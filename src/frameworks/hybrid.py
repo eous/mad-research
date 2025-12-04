@@ -18,13 +18,16 @@ Key insights from literature:
 - Anonymization prevents sycophancy bias
 """
 
+import logging
 from dataclasses import dataclass
 from typing import List, Optional, Literal
 from enum import Enum
 
+logger = logging.getLogger(__name__)
+
 from ..agents.base import BaseAgent, Response, Context, AgentConfig, AgentRole
 from .som import SoMFramework, SoMConfig, TopologyConfig, TopologyType
-from .procon import ProConFramework, ProConConfig, ChallengeOutcome
+from .procon import ProConFramework, ProConConfig, ChallengeOutcome, ChallengeResult, BiasStats
 
 
 class TaskType(Enum):
@@ -75,6 +78,7 @@ class HybridResult:
     som_responses: List[Response]
     challenge_triggered: bool
     challenge_outcome: Optional[ChallengeOutcome] = None
+    challenge_result: Optional[ChallengeResult] = None  # Full result with adjudication
     total_tokens: int = 0
     total_latency_ms: int = 0
 
@@ -149,6 +153,8 @@ class HybridFramework:
 
     def _create_som_agents(self) -> List[BaseAgent]:
         """Create diverse agents for SoM phase."""
+        from ..agents.factory import create_agent
+
         agents = []
         for i, model in enumerate(self.config.som_models):
             config = AgentConfig(
@@ -156,16 +162,15 @@ class HybridFramework:
                 role=AgentRole.PROPOSER,
                 anonymize_self=self.config.anonymize,
             )
-            # TODO: Use actual LLMAgent when implemented
-            from ..agents.base import LLMAgent
-            agents.append(LLMAgent(f"som_agent_{i}", config))
+            agents.append(create_agent(f"som_agent_{i}", config))
         return agents
 
     def _create_agent(self, name: str, model: str, role: AgentRole) -> BaseAgent:
         """Create a single agent."""
+        from ..agents.factory import create_agent
+
         config = AgentConfig(model=model, role=role)
-        from ..agents.base import LLMAgent
-        return LLMAgent(name, config)
+        return create_agent(name, config)
 
     async def solve(self, problem: str) -> HybridResult:
         """
@@ -183,7 +188,33 @@ class HybridFramework:
         # ============================================
         # Phase 1: SoM Exploration
         # ============================================
-        som_responses = await self.som.explore(problem)
+        try:
+            som_responses = await self.som.explore(problem)
+        except Exception as e:
+            # Graceful degradation: return error result
+            logger.error(
+                "SoM exploration failed for problem: %s. Error: %s",
+                problem[:100] + "..." if len(problem) > 100 else problem,
+                str(e),
+                exc_info=True,
+            )
+            error_response = Response(
+                agent_id="error",
+                content=f"SoM exploration failed: {str(e)}",
+                answer=None,
+                reasoning=None,
+                confidence=0.0,
+                round_num=0,
+            )
+            return HybridResult(
+                final_answer=f"Error: {str(e)}",
+                final_response=error_response,
+                som_responses=[error_response],
+                challenge_triggered=False,
+                challenge_outcome=None,
+                total_tokens=0,
+                total_latency_ms=0,
+            )
 
         total_tokens += sum(r.tokens_used for r in som_responses)
         total_latency += sum(r.latency_ms for r in som_responses)
@@ -198,6 +229,7 @@ class HybridFramework:
 
         challenge_triggered = False
         challenge_outcome = None
+        challenge_result = None
         final_response = synthesis
 
         if should_challenge:
@@ -212,12 +244,24 @@ class HybridFramework:
                 previous_responses=som_responses,
             )
 
-            result = await self.procon.challenge(synthesis, context)
-            challenge_outcome = result.outcome
-            final_response = result.response
+            try:
+                challenge_result = await self.procon.challenge(synthesis, context)
+                challenge_outcome = challenge_result.outcome
+                final_response = challenge_result.response
 
-            total_tokens += final_response.tokens_used
-            total_latency += final_response.latency_ms
+                total_tokens += final_response.tokens_used
+                total_latency += final_response.latency_ms
+            except Exception as e:
+                # Graceful degradation: skip challenge, use synthesis
+                logger.warning(
+                    "Pro/Con challenge failed, falling back to SoM synthesis. "
+                    "Problem: %s. Error: %s",
+                    problem[:100] + "..." if len(problem) > 100 else problem,
+                    str(e),
+                    exc_info=True,
+                )
+                challenge_triggered = False
+                final_response = synthesis
 
         # ============================================
         # Phase 4: Aggregation
@@ -231,6 +275,7 @@ class HybridFramework:
             som_responses=som_responses,
             challenge_triggered=challenge_triggered,
             challenge_outcome=challenge_outcome,
+            challenge_result=challenge_result,
             total_tokens=total_tokens,
             total_latency_ms=total_latency,
         )
@@ -253,8 +298,8 @@ class HybridFramework:
 
         # Check consensus
         if self.config.skip_challenge_on_consensus:
-            answers = [r.answer for r in som_responses if r.answer]
-            if answers:
+            answers = [r.answer for r in som_responses if r.answer is not None]
+            if len(answers) > 0:
                 from collections import Counter
                 counter = Counter(answers)
                 most_common_ratio = counter.most_common(1)[0][1] / len(answers)
@@ -297,16 +342,51 @@ class HybridFramework:
             counter = Counter(a for a, _ in answers)
             return counter.most_common(1)[0][0]
 
+    def get_bias_stats(self) -> BiasStats:
+        """Get bias statistics from the Pro/Con framework.
+
+        Returns:
+            BiasStats with challenger/defender win rates and bias detection
+        """
+        return self.procon.get_bias_stats()
+
+    def reset_bias_stats(self) -> None:
+        """Reset bias tracking statistics."""
+        self.procon.reset_bias_stats()
+
     def _consensus_synthesis(self, responses: List[Response]) -> str:
         """
         Consensus-based aggregation for knowledge tasks.
 
-        Combines insights from all responses rather than voting.
+        Groups answers by normalized value and returns the best response
+        from the group with the highest total confidence.
         """
-        # For now, return highest-confidence response
-        # TODO: Implement actual synthesis using moderator
-        best = max(responses, key=lambda r: r.confidence)
-        return best.answer or best.content
+        if not responses:
+            return "No responses to synthesize"
+
+        # Group responses by normalized answer (strip, lowercase)
+        groups: dict[str, list[Response]] = {}
+        for r in responses:
+            if r.answer is not None:
+                normalized = r.answer.strip().lower()
+                if normalized not in groups:
+                    groups[normalized] = []
+                groups[normalized].append(r)
+
+        if not groups:
+            # No valid answers, return highest-confidence content
+            best = max(responses, key=lambda r: r.confidence)
+            return best.answer or best.content
+
+        # Find group with highest total confidence
+        best_group = max(
+            groups.values(),
+            key=lambda group: sum(r.confidence for r in group)
+        )
+
+        # Return best response from that group
+        best_response = max(best_group, key=lambda r: r.confidence)
+        return best_response.answer or best_response.content
 
 
 class DifficultyRouter:

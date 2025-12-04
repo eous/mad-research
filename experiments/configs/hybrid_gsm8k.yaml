@@ -1,0 +1,44 @@
+# Experiment configuration for GSM8K benchmark
+# Usage: python -m src.experiments.runner --config experiments/configs/hybrid_gsm8k.yaml
+
+benchmark: gsm8k
+sample_size: 500
+seed: 42
+
+output_dir: experiments/results
+output_name: gsm8k_hybrid_run1
+checkpoint_interval: 50
+
+# Methods to compare
+methods:
+  - single_cot
+  - self_consistency_k5
+  - heterogeneous_som
+  - hybrid_mad
+
+# Model configurations
+models:
+  # Single agent / self-consistency model
+  single: gpt-4o
+
+  # Society of Mind models (diverse set)
+  som:
+    - gpt-4o
+    - gpt-4o-mini
+    - claude-3-5-sonnet-latest
+    - claude-3-opus-latest
+
+  # Homogeneous SoM (for ablation)
+  homogeneous: gpt-4o
+  num_agents: 4
+
+  # Pro/Con debate roles
+  challenger: gpt-4o
+  defender: claude-3-5-sonnet-latest
+  moderator: gpt-4o
+
+  # Task type for aggregation
+  task_type: reasoning  # reasoning -> voting, knowledge -> consensus
+
+# Resume from checkpoint if available
+resume: true

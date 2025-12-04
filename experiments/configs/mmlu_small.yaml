@@ -1,0 +1,44 @@
+# MMLU Small Tier - 5 samples for validation/smoke testing
+# Usage: python -m src.experiments.runner --config experiments/configs/mmlu_small.yaml
+
+benchmark: mmlu
+sample_size: 5
+seed: 42
+
+output_dir: experiments/results
+output_name: mmlu_small_results
+checkpoint_interval: 2
+
+# Methods to compare
+methods:
+  - single_cot
+  - self_consistency_k5
+  - heterogeneous_som
+  - hybrid_mad
+
+# Model configurations
+models:
+  # Single agent / self-consistency model
+  single: gpt-5
+
+  # Society of Mind models (diverse set)
+  som:
+    - gpt-5
+    - gpt-5.1
+    - claude-sonnet-4-5-20250929
+    - claude-opus-4-5-20251101
+
+  # Homogeneous SoM (for ablation)
+  homogeneous: gpt-5
+  num_agents: 4
+
+  # Pro/Con debate roles
+  challenger: gpt-5
+  defender: claude-sonnet-4-5-20250929
+  moderator: gpt-5
+
+  # Task type for aggregation (knowledge -> consensus)
+  task_type: knowledge
+
+# Resume from checkpoint if available
+resume: true

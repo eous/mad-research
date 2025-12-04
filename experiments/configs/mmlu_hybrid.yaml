@@ -1,0 +1,39 @@
+# Experiment configuration for MMLU benchmark
+# Usage: python -m src.experiments.runner --config experiments/configs/mmlu_hybrid.yaml
+
+benchmark: mmlu
+sample_size: 500
+seed: 42
+
+output_dir: experiments/results
+output_name: mmlu_hybrid_run1
+checkpoint_interval: 50
+
+# Methods to compare
+methods:
+  - single_cot
+  - self_consistency_k5
+  - heterogeneous_som
+  - hybrid_mad
+
+# Model configurations
+models:
+  single: gpt-4o
+
+  som:
+    - gpt-4o
+    - gpt-4o-mini
+    - claude-3-5-sonnet-latest
+    - claude-3-opus-latest
+
+  homogeneous: gpt-4o
+  num_agents: 4
+
+  challenger: gpt-4o
+  defender: claude-3-5-sonnet-latest
+  moderator: gpt-4o
+
+  # Knowledge tasks use consensus instead of voting
+  task_type: knowledge
+
+resume: true

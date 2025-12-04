@@ -12,11 +12,14 @@ Key principles:
 - Confidence calibration for fair judging
 """
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, List
 from enum import Enum
 
-from ..agents.base import BaseAgent, Response, Context, Critique, AgentRole
+logger = logging.getLogger(__name__)
+
+from ..agents.base import Adjudication, BaseAgent, Response, Context, Critique, AgentRole
 
 
 class ChallengeOutcome(Enum):
@@ -34,6 +37,85 @@ class ChallengeResult:
     challenge: Optional[Critique] = None
     defense: Optional[str] = None
     moderator_reasoning: Optional[str] = None
+    adjudication: Optional[Adjudication] = None  # Full structured adjudication
+
+
+@dataclass
+class BiasStats:
+    """Statistics for detecting moderator bias."""
+    total_adjudications: int = 0
+    challenger_wins: int = 0  # replaced outcomes
+    defender_wins: int = 0  # accepted outcomes
+    revisions: int = 0  # revised outcomes
+    avg_challenger_score: float = 0.0
+    avg_defender_score: float = 0.0
+
+    def update(self, adjudication: Adjudication, outcome: ChallengeOutcome) -> None:
+        """Update stats with a new adjudication result."""
+        self.total_adjudications += 1
+
+        if outcome == ChallengeOutcome.REPLACED:
+            self.challenger_wins += 1
+        elif outcome == ChallengeOutcome.ACCEPTED:
+            self.defender_wins += 1
+        else:
+            self.revisions += 1
+
+        # Update running averages
+        n = self.total_adjudications
+        self.avg_challenger_score = (
+            (self.avg_challenger_score * (n - 1) + adjudication.challenger_score) / n
+        )
+        self.avg_defender_score = (
+            (self.avg_defender_score * (n - 1) + adjudication.defender_score) / n
+        )
+
+    @property
+    def challenger_win_rate(self) -> float:
+        """Proportion of times challenger wins (replaced)."""
+        if self.total_adjudications == 0:
+            return 0.0
+        return self.challenger_wins / self.total_adjudications
+
+    @property
+    def defender_win_rate(self) -> float:
+        """Proportion of times defender wins (accepted)."""
+        if self.total_adjudications == 0:
+            return 0.0
+        return self.defender_wins / self.total_adjudications
+
+    @property
+    def revision_rate(self) -> float:
+        """Proportion of times response is revised."""
+        if self.total_adjudications == 0:
+            return 0.0
+        return self.revisions / self.total_adjudications
+
+    def is_biased(self, threshold: float = 0.8) -> bool:
+        """Check if moderator shows significant bias toward one side.
+
+        Args:
+            threshold: Win rate above which we consider bias (default 0.8 = 80%)
+
+        Returns:
+            True if either side wins more than threshold of the time
+        """
+        if self.total_adjudications < 5:
+            return False  # Not enough data
+
+        return self.challenger_win_rate > threshold or self.defender_win_rate > threshold
+
+    def get_bias_direction(self) -> Optional[str]:
+        """Get direction of bias if any.
+
+        Returns:
+            "challenger", "defender", or None if no significant bias
+        """
+        if not self.is_biased():
+            return None
+        if self.challenger_win_rate > self.defender_win_rate:
+            return "challenger"
+        return "defender"
 
 
 @dataclass
@@ -51,6 +133,9 @@ class ProConConfig:
     # Judge calibration
     use_confidence_weighting: bool = True
     position_swap_for_bias: bool = True  # Swap positions to detect bias
+
+    # Bias detection
+    bias_threshold: float = 0.8  # Warn if one side wins > 80% of time
 
 
 class ProConFramework:
@@ -92,6 +177,7 @@ class ProConFramework:
         self.defender = defender
         self.moderator = moderator
         self.config = config or ProConConfig()
+        self.bias_stats = BiasStats()
 
     async def challenge(
         self,
@@ -142,8 +228,18 @@ class ProConFramework:
 
         # Severity check
         severity_order = ["minor", "major", "critical"]
-        min_idx = severity_order.index(self.config.min_severity_for_revision)
-        critique_idx = severity_order.index(critique.severity)
+        try:
+            min_idx = severity_order.index(self.config.min_severity_for_revision)
+        except ValueError:
+            # Invalid config severity, default to "major"
+            min_idx = severity_order.index("major")
+
+        try:
+            critique_idx = severity_order.index(critique.severity)
+        except ValueError:
+            # Invalid critique severity, treat as minor (most conservative)
+            critique_idx = 0
+
         if critique_idx < min_idx:
             return False
 
@@ -185,22 +281,30 @@ class ProConFramework:
         """
         Moderator adjudicates between challenge and defense.
 
+        Uses structured adjudication for reliable decision parsing.
         Returns decision on whether to accept, revise, or replace.
         """
-        # Build adjudication context
-        adjudication_context = Context(
-            problem=context.problem,
-            round_num=context.round_num,
-            previous_responses=[candidate],
-            previous_critiques=[critique],
-            moderator_synthesis=defense,
+        # Get structured adjudication from moderator
+        adjudication = await self.moderator.adjudicate(
+            candidate, critique, defense, context
         )
 
-        # Get moderator decision
-        decision = await self.moderator.generate(adjudication_context)
+        # Map decision string to outcome enum
+        decision_map = {
+            "accept": ChallengeOutcome.ACCEPTED,
+            "revise": ChallengeOutcome.REVISED,
+            "replace": ChallengeOutcome.REPLACED,
+        }
+        outcome = decision_map.get(adjudication.decision, ChallengeOutcome.ACCEPTED)
 
-        # Parse decision (simplified - real implementation would be more robust)
-        outcome = self._parse_decision(decision)
+        # Log adjudication details
+        logger.info(
+            f"Adjudication: {outcome.value} "
+            f"(challenger={adjudication.challenger_score:.2f}, "
+            f"defender={adjudication.defender_score:.2f}, "
+            f"critique={adjudication.critique_validity}, "
+            f"defense={adjudication.defense_adequacy})"
+        )
 
         if outcome == ChallengeOutcome.ACCEPTED:
             final_response = candidate
@@ -213,9 +317,22 @@ class ProConFramework:
             final_response = Response(
                 agent_id="challenger_alternative",
                 content=critique.proposed_fix or critique.content,
-                answer=None,  # Would need to extract
+                answer=critique.proposed_fix,  # Use proposed fix as answer
                 confidence=critique.confidence,
                 round_num=context.round_num,
+            )
+
+        # Track bias statistics
+        self.bias_stats.update(adjudication, outcome)
+
+        # Warn if bias detected
+        if self.bias_stats.is_biased(self.config.bias_threshold):
+            bias_dir = self.bias_stats.get_bias_direction()
+            logger.warning(
+                f"Potential moderator bias detected toward {bias_dir}: "
+                f"challenger_win_rate={self.bias_stats.challenger_win_rate:.1%}, "
+                f"defender_win_rate={self.bias_stats.defender_win_rate:.1%} "
+                f"(n={self.bias_stats.total_adjudications})"
             )
 
         return ChallengeResult(
@@ -223,19 +340,21 @@ class ProConFramework:
             response=final_response,
             challenge=critique,
             defense=defense,
-            moderator_reasoning=decision.reasoning,
+            moderator_reasoning=adjudication.reasoning,
+            adjudication=adjudication,
         )
 
-    def _parse_decision(self, decision: Response) -> ChallengeOutcome:
-        """Parse moderator's decision into an outcome."""
-        content_lower = decision.content.lower()
+    def get_bias_stats(self) -> BiasStats:
+        """Get current bias statistics.
 
-        if "replace" in content_lower or "challenger" in content_lower:
-            return ChallengeOutcome.REPLACED
-        elif "revise" in content_lower or "modify" in content_lower:
-            return ChallengeOutcome.REVISED
-        else:
-            return ChallengeOutcome.ACCEPTED
+        Returns:
+            BiasStats with win rates and bias detection
+        """
+        return self.bias_stats
+
+    def reset_bias_stats(self) -> None:
+        """Reset bias tracking statistics."""
+        self.bias_stats = BiasStats()
 
     async def _generate_revision(
         self,
@@ -264,14 +383,29 @@ class CatfishAgent(BaseAgent):
     Key mechanisms:
     - Complexity-aware intervention: Engage more on difficult problems
     - Tone-calibrated critique: Balance challenge with collaboration
+
+    Uses a wrapped LLM agent for actual dissent and critique generation.
     """
 
-    def __init__(self, agent_id: str, config, complexity_threshold: float = 0.5):
+    def __init__(
+        self,
+        agent_id: str,
+        config,
+        complexity_threshold: float = 0.5,
+        wrapped_agent: Optional[BaseAgent] = None,
+    ):
         super().__init__(agent_id, config)
         self.complexity_threshold = complexity_threshold
 
+        # Create or use provided wrapped agent for LLM calls
+        if wrapped_agent is not None:
+            self._wrapped_agent = wrapped_agent
+        else:
+            from ..agents.factory import create_agent
+            self._wrapped_agent = create_agent(f"{agent_id}_wrapped", config)
+
     async def generate(self, context: Context) -> Response:
-        """Generate dissenting perspective."""
+        """Generate dissenting perspective (PLACEHOLDER - returns static response)."""
         # Assess problem complexity
         complexity = self._assess_complexity(context)
 
@@ -288,20 +422,26 @@ class CatfishAgent(BaseAgent):
         return await self._generate_dissent(context)
 
     async def critique(self, response: Response, context: Context) -> Critique:
-        """Generate critical but constructive critique."""
-        # Always look for potential issues, but calibrate tone
+        """Generate critical but constructive critique using wrapped LLM agent."""
+        # Assess complexity to calibrate critique
         complexity = self._assess_complexity(context)
 
         # Higher complexity = more aggressive critique
         severity = "critical" if complexity > 0.8 else "major" if complexity > 0.5 else "minor"
 
+        # Use wrapped agent to generate LLM-backed critique
+        llm_critique = await self._wrapped_agent.critique(response, context)
+
+        # Override severity based on complexity assessment
         return Critique(
             agent_id=self.agent_id,
             target_response_id=response.agent_id,
-            critique_type="flaw",
-            content="[Catfish critique would be generated here]",
+            critique_type=llm_critique.critique_type,
+            content=llm_critique.content,
+            specific_spans=llm_critique.specific_spans,
+            proposed_fix=llm_critique.proposed_fix,
             severity=severity,
-            confidence=complexity,
+            confidence=max(llm_critique.confidence, complexity),
         )
 
     async def refine(
@@ -342,11 +482,19 @@ class CatfishAgent(BaseAgent):
         return min(score, 1.0)
 
     async def _generate_dissent(self, context: Context) -> Response:
-        """Generate substantive dissenting perspective."""
-        # Would use LLM to generate alternative viewpoint
+        """Generate substantive dissenting perspective using wrapped LLM agent."""
+        # Use wrapped agent to generate LLM-backed dissent
+        llm_response = await self._wrapped_agent.generate(context)
+
+        # Return response with catfish agent ID
         return Response(
             agent_id=self.agent_id,
-            content="[Dissenting perspective would be generated here]",
-            confidence=0.7,
+            content=llm_response.content,
+            answer=llm_response.answer,
+            reasoning=llm_response.reasoning,
+            confidence=llm_response.confidence,
+            evidence=llm_response.evidence,
             round_num=context.round_num,
+            tokens_used=llm_response.tokens_used,
+            latency_ms=llm_response.latency_ms,
         )

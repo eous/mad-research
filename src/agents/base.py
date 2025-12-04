@@ -1,7 +1,9 @@
 """Base agent class and core data structures for multi-agent debate."""
 
+import json
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
 from typing import List, Optional, Literal
 from enum import Enum
 
@@ -45,6 +47,12 @@ class Response:
     tokens_used: int = 0
     latency_ms: int = 0
 
+    # For conversation tracking (populated by agents)
+    role: str = ""  # proposer, challenger, defender, moderator
+    model: str = ""  # Model name used
+    system_prompt: str = ""  # System prompt used for this generation
+    input_messages: List[dict] = field(default_factory=list)  # Messages sent to model
+
 
 @dataclass
 class Critique:
@@ -57,6 +65,24 @@ class Critique:
     proposed_fix: Optional[str] = None
     severity: Literal["minor", "major", "critical"] = "minor"
     confidence: float = 0.5
+
+
+@dataclass
+class Adjudication:
+    """Result of moderator adjudication between challenger and defender."""
+    agent_id: str
+    decision: Literal["accept", "revise", "replace"]
+    challenger_score: float  # 0-1
+    defender_score: float  # 0-1
+    reasoning: str
+    key_factors: List[str] = field(default_factory=list)
+    critique_validity: Literal["valid", "partially_valid", "invalid"] = "partially_valid"
+    defense_adequacy: Literal["adequate", "partially_adequate", "inadequate"] = "partially_adequate"
+    confidence: float = 0.5
+
+    # Metadata
+    tokens_used: int = 0
+    latency_ms: int = 0
 
 
 @dataclass
@@ -83,10 +109,80 @@ class BaseAgent(ABC):
     - refine(): Improve own response based on feedback
     """
 
-    def __init__(self, agent_id: str, config: AgentConfig):
+    def __init__(
+        self,
+        agent_id: str,
+        config: AgentConfig,
+        history_flush_interval: Optional[int] = None,
+    ):
         self.agent_id = agent_id
         self.config = config
         self.history: List[Response] = []
+        self.history_flush_interval = history_flush_interval
+        self._history_storage_path: Optional[Path] = None
+
+    def flush_history(self, storage_path: Optional[str] = None) -> int:
+        """
+        Flush agent history to storage and clear in-memory history.
+
+        Args:
+            storage_path: Path to JSON file for storing history (append mode).
+                         If None, uses previously set path from auto-flush.
+
+        Returns:
+            Number of items flushed.
+
+        Raises:
+            ValueError: If no storage path is provided and none was set.
+        """
+        if not self.history:
+            return 0
+
+        path = Path(storage_path) if storage_path else self._history_storage_path
+        if path is None:
+            raise ValueError("No storage path provided for history flush")
+
+        # Ensure parent directory exists
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Convert history to serializable format
+        history_data = []
+        for response in self.history:
+            data = asdict(response)
+            history_data.append(data)
+
+        # Append to file (read existing, extend, write back)
+        existing_data = []
+        if path.exists():
+            with open(path, "r") as f:
+                try:
+                    existing_data = json.load(f)
+                except json.JSONDecodeError:
+                    existing_data = []
+
+        existing_data.extend(history_data)
+
+        with open(path, "w") as f:
+            json.dump(existing_data, f, indent=2)
+
+        # Clear in-memory history and return count
+        flushed_count = len(self.history)
+        self.history.clear()
+        return flushed_count
+
+    def _maybe_auto_flush(self, storage_path: Optional[str] = None) -> None:
+        """Check if auto-flush is needed and perform it if so."""
+        if self.history_flush_interval is None:
+            return
+        if len(self.history) >= self.history_flush_interval:
+            if storage_path:
+                self._history_storage_path = Path(storage_path)
+            if self._history_storage_path:
+                self.flush_history()
+
+    def set_history_storage_path(self, path: str) -> None:
+        """Set the default storage path for auto-flush."""
+        self._history_storage_path = Path(path)
 
     @abstractmethod
     async def generate(self, context: Context) -> Response:
@@ -135,6 +231,33 @@ class BaseAgent(ABC):
         """
         pass
 
+    async def adjudicate(
+        self,
+        candidate: Response,
+        critique: Critique,
+        defense: str,
+        context: Context
+    ) -> Adjudication:
+        """
+        Adjudicate between challenger's critique and defender's response.
+
+        This is optional - only MODERATOR agents need to implement this.
+        Default implementation raises NotImplementedError.
+
+        Args:
+            candidate: The original response being challenged
+            critique: The challenger's critique
+            defense: The defender's defense text
+            context: Current debate context
+
+        Returns:
+            Adjudication with decision, scores, and reasoning
+        """
+        raise NotImplementedError(
+            f"Agent {self.agent_id} does not support adjudication. "
+            "Only MODERATOR agents implement this method."
+        )
+
     def should_change_position(self, critiques: List[Critique]) -> bool:
         """
         Decide whether to change position based on critiques.
@@ -173,120 +296,7 @@ class BaseAgent(ABC):
         )
 
 
-class LLMAgent(BaseAgent):
-    """
-    Concrete agent implementation using LLM APIs.
-
-    Supports OpenAI, Anthropic, and Together AI backends.
-    """
-
-    def __init__(self, agent_id: str, config: AgentConfig, client=None):
-        super().__init__(agent_id, config)
-        self.client = client  # Injected API client
-
-    async def generate(self, context: Context) -> Response:
-        """Generate response using LLM."""
-        prompt = self._build_generation_prompt(context)
-
-        # TODO: Implement actual API call
-        # response = await self.client.chat.completions.create(...)
-
-        raise NotImplementedError("LLM API integration pending")
-
-    async def critique(self, response: Response, context: Context) -> Critique:
-        """Generate critique using LLM."""
-        prompt = self._build_critique_prompt(response, context)
-
-        # TODO: Implement actual API call
-        raise NotImplementedError("LLM API integration pending")
-
-    async def refine(
-        self,
-        response: Response,
-        critiques: List[Critique],
-        context: Context
-    ) -> Response:
-        """Refine response using LLM."""
-        if not self.should_change_position(critiques):
-            return response
-
-        prompt = self._build_refinement_prompt(response, critiques, context)
-
-        # TODO: Implement actual API call
-        raise NotImplementedError("LLM API integration pending")
-
-    def _build_generation_prompt(self, context: Context) -> str:
-        """Build prompt for initial generation."""
-        parts = [
-            f"Problem: {context.problem}",
-            "",
-            "Provide your answer with clear reasoning.",
-            "",
-            "Format:",
-            "ANSWER: [your answer]",
-            "REASONING: [step-by-step reasoning]",
-            f"CONFIDENCE: [0.0-1.0]",
-        ]
-
-        if context.previous_responses and not context.anonymized:
-            parts.insert(2, "Previous responses from other agents:")
-            for r in context.previous_responses:
-                parts.insert(3, f"- {r.content[:200]}...")
-
-        return "\n".join(parts)
-
-    def _build_critique_prompt(self, response: Response, context: Context) -> str:
-        """Build prompt for critique generation."""
-        parts = [
-            f"Problem: {context.problem}",
-            "",
-            f"Response to critique:",
-            response.content,
-            "",
-            "Identify specific issues with this response.",
-            "You MUST cite specific spans from the response.",
-            "Provide a proposed fix for each issue.",
-            "",
-            "Format:",
-            "ISSUE: [description]",
-            "SPAN: [quoted text from response]",
-            "FIX: [proposed correction]",
-            "SEVERITY: [minor/major/critical]",
-        ]
-
-        return "\n".join(parts)
-
-    def _build_refinement_prompt(
-        self,
-        response: Response,
-        critiques: List[Critique],
-        context: Context
-    ) -> str:
-        """Build prompt for response refinement."""
-        parts = [
-            f"Problem: {context.problem}",
-            "",
-            "Your previous response:",
-            response.content,
-            "",
-            "Critiques received:",
-        ]
-
-        for c in critiques:
-            parts.append(f"- [{c.severity}] {c.content}")
-            if c.proposed_fix:
-                parts.append(f"  Suggested fix: {c.proposed_fix}")
-
-        parts.extend([
-            "",
-            "Refine your response based on valid critiques.",
-            "Explain what you changed and why.",
-            "",
-            "Format:",
-            "ANSWER: [your refined answer]",
-            "REASONING: [updated reasoning]",
-            "CHANGES: [what you changed based on feedback]",
-            "CONFIDENCE: [0.0-1.0]",
-        ])
-
-        return "\n".join(parts)
+# Note: Concrete agent implementations are in:
+# - oai_cli/agent.py (OpenAI)
+# - ant_cli/agent.py (Anthropic)
+# Use factory.create_agent() to instantiate the appropriate agent.

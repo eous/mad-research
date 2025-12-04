@@ -1,6 +1,6 @@
 # Research Progress Tracker
 
-## Current Status: Literature Review Complete, Implementation Starting
+## Current Status: Core Implementation Complete, Ready for Experiments
 
 ---
 
@@ -23,47 +23,96 @@
 - [x] Anonymization prevents sycophancy
 - [x] Phased adversarial→collaborative transition most effective
 
+### LLM Integration (Complete - 2024-12-04)
+
+- [x] OpenAI agent (`src/agents/oai_cli/`)
+  - Native structured outputs via `response_format`
+  - Pydantic models for GenerationOutput, CritiqueOutput, RefinementOutput
+- [x] Anthropic agent (`src/agents/ant_cli/`)
+  - Tool-based structured outputs via `tool_choice`
+  - Tool definitions for forced structured responses
+- [x] Agent factory (`src/agents/factory.py`)
+  - Auto-detection of provider from model name
+  - Cost estimation per model
+
+### Data Infrastructure (Complete - 2024-12-04)
+
+- [x] Schema (`src/common/schema.py`)
+  - MADDebateRecord with flattened fields for parquet
+  - AgentOutput for per-agent results
+  - JSON serialization for nested structures
+- [x] Storage (`src/common/storage.py`)
+  - Parquet read/write with metadata embedding
+  - Checkpointing for crash recovery
+  - Summary statistics computation
+
+### Evaluation Infrastructure (Complete - 2024-12-04)
+
+- [x] Benchmark loaders (`src/evaluation/benchmarks.py`)
+  - GSM8K: Math reasoning (1,319 problems)
+  - MMLU: Knowledge tasks (14,042 problems)
+  - Answer extraction and verification per benchmark
+- [x] Metrics (`src/evaluation/metrics.py`)
+  - EvalResult aggregation
+  - Method comparison tables
+  - Accuracy by category analysis
+
+### Experiment Infrastructure (Complete - 2024-12-04)
+
+- [x] Baselines (`src/experiments/baselines.py`)
+  - SingleCoT: Direct prompting
+  - SelfConsistency: k=5 with majority voting
+  - HomogeneousSoM: Same model for all agents
+  - HeterogeneousSoM: Diverse models
+  - HybridMAD: Full SoM + Pro/Con
+- [x] Runner (`src/experiments/runner.py`)
+  - YAML config loading
+  - Checkpointing during runs
+  - Comparison table output
+- [x] Configs (`experiments/configs/`)
+  - hybrid_gsm8k.yaml
+  - mmlu_hybrid.yaml
+
+### Tests (Complete - 2024-12-04)
+
+- [x] test_agents.py: Factory, parsing, config tests
+- [x] test_storage.py: Parquet roundtrip, checkpointing
+- [x] test_benchmarks.py: Answer extraction, verification
+
 ---
 
-## In Progress
+## Ready to Run
 
-### Repository Setup
-- [x] Initialize git repository
-- [x] Create CLAUDE.md with project context
-- [x] Create docs/PLAN.md with architecture
-- [x] Create docs/PROGRESS.md (this file)
-- [ ] Create docs/LITERATURE.md with paper summaries
-- [ ] Set up src/ directory structure
-- [ ] Create requirements.txt and .gitignore
-- [ ] Initial commit
+### Run First Experiment
 
-### Framework Design
-- [ ] Define agent interfaces
-- [ ] Design message protocol
-- [ ] Specify topology options
-- [ ] Plan confidence gating mechanism
+```bash
+# Install dependencies
+pip install -r requirements.txt
+
+# Set environment variables
+export OPENAI_API_KEY=sk-...
+export ANTHROPIC_API_KEY=sk-ant-...
+
+# Run GSM8K experiment (500 samples)
+python -m src.experiments.runner --config experiments/configs/hybrid_gsm8k.yaml
+
+# Run MMLU experiment
+python -m src.experiments.runner --config experiments/configs/mmlu_hybrid.yaml
+```
 
 ---
 
 ## Next Steps
 
-### Immediate (This Week)
-1. Complete repository setup
-2. Implement base agent class
-3. Set up API integrations (OpenAI, Anthropic, local models)
-4. Create simple SoM prototype
+### Immediate
+1. Run first GSM8K experiment with 500 samples
+2. Analyze results and validate against literature baselines
+3. Tune confidence threshold for gating
 
-### Short-term (Next 2 Weeks)
-1. Implement Pro/Con challenge module
-2. Build hybrid framework
-3. Set up GSM8K benchmark evaluation
-4. Run initial experiments
-
-### Medium-term (Month)
-1. Full ablation studies
-2. Cost-accuracy Pareto analysis
+### Short-term
+1. Full ablation studies (topology, rounds, anonymization)
+2. Cost-accuracy Pareto frontier analysis
 3. Failure mode investigation
-4. Write up findings
 
 ---
 

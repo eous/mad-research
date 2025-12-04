@@ -11,9 +11,14 @@ Key principles:
 - Sparse topology (each agent sees k neighbors) reduces cost 40-50%
 """
 
+import asyncio
+import logging
+import random
 from dataclasses import dataclass
 from typing import List, Optional, Dict
 from enum import Enum
+
+logger = logging.getLogger(__name__)
 
 from ..agents.base import BaseAgent, Response, Context, Critique
 
@@ -31,6 +36,7 @@ class TopologyConfig:
     """Configuration for agent communication topology."""
     topology_type: TopologyType = TopologyType.SPARSE_RING
     neighbors_k: int = 2  # For sparse topologies
+    seed: Optional[int] = None  # For reproducible random topologies
 
 
 @dataclass
@@ -53,6 +59,8 @@ class Topology:
     def __init__(self, config: TopologyConfig, num_agents: int):
         self.config = config
         self.num_agents = num_agents
+        # Create seeded random instance for reproducibility
+        self._rng = random.Random(config.seed) if config.seed is not None else random.Random()
         self._adjacency = self._build_adjacency()
 
     def _build_adjacency(self) -> Dict[int, List[int]]:
@@ -73,11 +81,10 @@ class Topology:
                 adjacency[i] = list(set(neighbors))[:k]  # Limit to k
 
         elif self.config.topology_type == TopologyType.SPARSE_RANDOM:
-            import random
             k = self.config.neighbors_k
             for i in range(self.num_agents):
                 others = [j for j in range(self.num_agents) if j != i]
-                adjacency[i] = random.sample(others, min(k, len(others)))
+                adjacency[i] = self._rng.sample(others, min(k, len(others)))
 
         return adjacency
 
@@ -131,13 +138,11 @@ class SoMFramework:
         Returns:
             List of final responses from all agents
         """
-        # Round 0: Independent generation
+        # Round 0: Independent generation (parallel)
         context = Context(problem=problem, round_num=0, anonymized=self.config.anonymize)
-        responses = []
-
-        for agent in self.agents:
-            response = await agent.generate(context)
-            responses.append(response)
+        responses = list(await asyncio.gather(*[
+            agent.generate(context) for agent in self.agents
+        ]))
 
         # Refinement rounds
         for round_num in range(1, self.config.max_rounds + 1):
@@ -147,10 +152,8 @@ class SoMFramework:
                 if agreement >= self.config.consensus_threshold:
                     break
 
-            # Each agent refines based on neighbors
-            refined_responses = []
-
-            for i, agent in enumerate(self.agents):
+            # Each agent refines based on neighbors (parallel)
+            async def refine_agent(i: int, agent: BaseAgent) -> Response:
                 # Get neighbor responses
                 neighbor_responses = self.topology.get_neighbor_responses(i, responses)
 
@@ -161,7 +164,7 @@ class SoMFramework:
                     ]
 
                 # Build context for refinement
-                context = Context(
+                ctx = Context(
                     problem=problem,
                     round_num=round_num,
                     previous_responses=neighbor_responses,
@@ -182,10 +185,13 @@ class SoMFramework:
                         ))
 
                 # Refine response
-                refined = await agent.refine(responses[i], critiques, context)
+                refined = await agent.refine(responses[i], critiques, ctx)
                 refined.round_num = round_num
-                refined_responses.append(refined)
+                return refined
 
+            refined_responses = list(await asyncio.gather(*[
+                refine_agent(i, agent) for i, agent in enumerate(self.agents)
+            ]))
             responses = refined_responses
 
         return responses
@@ -195,8 +201,8 @@ class SoMFramework:
         if not responses:
             return 0.0
 
-        answers = [r.answer for r in responses if r.answer]
-        if not answers:
+        answers = [r.answer for r in responses if r.answer is not None]
+        if len(answers) == 0:
             return 0.0
 
         # Find most common answer
